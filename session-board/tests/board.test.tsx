@@ -322,6 +322,68 @@ test('counts files changed with git, however Claude changed them', async ($, on)
   expect(await ui.find({ text: /3 files changed · 1 command$/ })).toBeDefined()
 })
 
+test('says what has not landed, so the session can be closed without asking', async ($, on) => {
+  world(on, () => ({ done: ['Fixed checkout totals'], ask: null }))
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ aaa111\n- bbb222\n+ ccc333\n'
+  gitAnswers['git rev-list --count HEAD --not --remotes'] = '1\n'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+
+  await $.turn.start({ text: 'fix checkout totals', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix', description: 'Commit the fix' })
+  await $.turn.complete(ended('Committed.'))
+  await settle()
+
+  // A commit already on main by patch (rebased and pushed) counts as landed; new untracked files count as uncommitted
+  expect(await ui.find({ text: /⚠ Not landed/ })).toBeDefined()
+  expect(await ui.find({ text: /2 commits not on main \(1 unpushed\) · 3 files uncommitted/ })).toBeDefined()
+
+  // Landed: pushed to main and nothing left in the working tree
+  gitAnswers['git cherry origin/main HEAD'] = '- aaa111\n- ccc333\n'
+  gitAnswers['git diff --name-only HEAD'] = ''
+  gitAnswers['git ls-files --others --exclude-standard'] = ''
+  await $.turn.start({ text: 'land it', turnId: 't2' })
+  await $.turn.complete(ended('Landed.', 't2'))
+  await settle()
+  expect(await ui.find({ text: /⚠ Not landed/ })).toBeUndefined()
+  expect(await ui.find({ text: /✓ Landed/ })).toBeDefined()
+  expect(await ui.find({ text: /all on origin\/main, nothing uncommitted/ })).toBeDefined()
+})
+
+test('the band says what has not landed while idle and the pane is out of sight', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ aaa111\n+ ccc333\n'
+  gitAnswers['git rev-list --count HEAD --not --remotes'] = '0\n'
+  const before = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'AbovePrompt', props: BAND })
+  // Nothing done in this session yet: a dirty tree it inherited is not news above the prompt
+  expect(await before.find({ text: /Not landed/ })).toBeUndefined()
+
+  await $.turn.start({ text: 'commit it', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix', description: 'Commit the fix' })
+  await $.turn.complete(ended('Committed.'))
+  await settle()
+  const band = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'AbovePrompt', props: BAND })
+  expect(await band.find({ text: /○ Idle/ })).toBeDefined()
+  expect(await band.find({ text: /⚠ Not landed: 2 commits not on main · 3 files uncommitted/ })).toBeDefined()
+})
+
+test('without a remote, measures against the local main and says nothing of pushing', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  delete gitAnswers['git symbolic-ref --short refs/remotes/origin/HEAD']
+  gitAnswers['git rev-parse --verify --quiet main'] = 'def456\n'
+  gitAnswers['git cherry main HEAD'] = '+ aaa111\n'
+  gitAnswers['git diff --name-only HEAD'] = ''
+  gitAnswers['git ls-files --others --exclude-standard'] = ''
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  await settle()
+
+  expect(await ui.find({ text: /·  1 commit not on main$/ })).toBeDefined()
+  expect(await ui.find({ text: /unpushed/ })).toBeUndefined()
+})
+
 test('knows which issue a read is for, from the call itself', () => {
   expect(issueRefFromRead('Bash', { command: 'gh issue view 57 --comments' })?.key).toBe('#57')
   expect(issueRefFromRead('Bash', { command: 'gh issue view 12 --repo acme/app' })).toEqual({ key: '#12', number: 12, repo: 'acme/app' })

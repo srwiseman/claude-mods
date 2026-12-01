@@ -20,6 +20,9 @@ A **Session** pane beside the Claude Code transcript that shows, at a glance, wh
    ✓ Added a regression test for resets
    + 4 earlier
 
+ ⚠ Not landed  ·  2 commits not on main
+   (1 unpushed) · 1 file uncommitted
+
  ───────────────────────────────────────
  $1.84                   5h ▓▓▓░░░░░ 42%
  Context ▓▓▓░░░░░ 38% · 380k / 1M
@@ -38,6 +41,7 @@ Sections only appear when they have something to say. When the pane is closed, o
 - **⚑ Needs you**: shown only when something is waiting on you: a permission dialog actually put to you (none in auto mode unless it asks), a question or plan to approve, or a few-word summary of what Claude's last message asks you to do. The count also shows in the status line and the pane's title.
 - **Status**: `● Working · 12m` with the last steps finished (from the short descriptions Claude gives its commands) and the one under way; `○ Idle` otherwise. Scheduled wakeups, recurring jobs and background tasks show beneath it as `⏱` lines. No model calls.
 - **Done**: plain-English results of each turn ("Fixed login after password resets"), not a list of commands, newest three with `+ N earlier` to expand; hover one for when it happened and what it took. The header counts the files this work changes, as a PR would show them (on a feature branch, the branch against where it left the default branch; on the default branch, your own commits since the session began, never what a pull brought in; plus uncommitted edits and files created during the session), and the commands run.
+- **Landed**: whether you can close the session without losing anything. `⚠ Not landed` counts the commits on this checkout that the default branch (`origin/main`, or a local `main` without a remote) doesn't have, how many of those were never pushed anywhere, and files changed but not committed (new files only if made during the session). A commit whose change is already on main, as after a rebase and push, counts as landed. Once the session has done anything and all of it is on main, it reads `✓ Landed`. It follows the session into a worktree, rechecks every turn and every two minutes while idle, and measures against what was last fetched (it never fetches), so work merged elsewhere on GitHub shows as landed after the next `git fetch`. While idle with the pane closed, unlanded work also shows in the band above the prompt.
 - **Footer**: the session's running cost as `/cost` totals it (an API-equivalent estimate on a subscription), your nearest usage limit as a meter, and how full the context window is (`Context ▓▓▓░░░░░ 38% · 380k / 1M`), each yellow from 80%. Where a setup reports no cost to mods, it says so instead of showing $0.00, and shows tokens processed instead.
 - **Copy summary** (or `c` while the pane has focus): copies the issue, PR link, Done list and totals as a short write-up for a PR description, standup or status message.
 
@@ -65,7 +69,7 @@ Like any mod, it runs with your permissions.
 - It reads every prompt and tool call in the session.
 - At the end of each turn it sends your request, a list of the files changed and commands run (last two path segments only), and Claude's last message to Claude Haiku 5.5 at low effort (Haiku 4.5 where 5.5 isn't offered yet), which writes the "Done" and "Needs you" lines: one small model call per turn on your plan or API key, a small fraction of a cent.
 - When it follows an issue, it sends the issue's text (up to 6,000 characters) to Haiku for the summary, once per issue, and for GitHub issues it runs `gh issue view` as you.
-- It runs read-only git commands in the session's folder (`rev-parse`, `symbolic-ref`, `merge-base`, `config user.email`, `log`, `diff --name-only`, `ls-files`) and reads file times to count files changed.
+- It runs read-only git commands in the session's folder (`rev-parse`, `symbolic-ref`, `merge-base`, `config user.email`, `log`, `diff --name-only`, `ls-files`, `cherry`, `rev-list --count`) and reads file times to count files changed and whether the work has landed. It never fetches, commits or pushes.
 - The Done log, files-changed count and issue are saved on your machine in Claude Code's plugin store, one entry per session, so they survive restarts and resumes. Entries untouched for 30 days are deleted.
 
 Run `claude plugin validate` on this folder to list every event it handles and every call it makes.

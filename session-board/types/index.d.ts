@@ -5,6 +5,10 @@ export type Activity = { edits: number; commands: number; baseSha?: string; file
 // taskId: a background command's id, matched against its completion notice; prompt: what a cron or wakeup
 // submits when it fires, so the fired one can be told apart; isRecurring: a cron that stays after firing
 export type Upcoming = { id: string; label: string; at?: number; taskId?: string; prompt?: string; isRecurring?: boolean }
+// Whether this session's work is safe to walk away from: commits HEAD holds that the default branch does not
+// (a patch already there counts as landed), how many of those no remote has, and changes not yet committed.
+// target: what it was measured against (origin/main); unpushed is absent where there is no remote to push to
+export type Landing = { target: string; commits: number; unpushed?: number; uncommitted: number }
 export type Need = { id: string; label: string; at: number }
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 // usd as /cost totals it; tokens summed from each turn, so a setup that reports no price still shows use
@@ -39,6 +43,6 @@ export type Issue = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'session-board': { done: Done[]; activity: Activity; upcoming: Upcoming[]; needs: Need[]; spend: Spend; issue: Issue | null; live: Live | null; isExpanded: boolean }
+    'session-board': { done: Done[]; activity: Activity; upcoming: Upcoming[]; needs: Need[]; spend: Spend; issue: Issue | null; live: Live | null; isExpanded: boolean; landing: Landing | null }
   }
 }

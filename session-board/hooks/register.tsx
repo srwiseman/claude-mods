@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Activity, Done, Issue, Live, Need, Upcoming } from '../types'
+import type { Activity, Done, Issue, Landing, Live, Need, Upcoming } from '../types'
 import {
   findIssueRef,
   findPrUrl,
@@ -25,6 +25,7 @@ const spend = atom({ plugin: 'session-board', key: 'spend' } as const, { limits:
 const issue = atom({ plugin: 'session-board', key: 'issue' } as const, null as Issue | null)
 const live = atom({ plugin: 'session-board', key: 'live' } as const, null as Live | null)
 const expanded = atom({ plugin: 'session-board', key: 'isExpanded' } as const, false)
+const landing = atom({ plugin: 'session-board', key: 'landing' } as const, null as Landing | null)
 
 // Where the pane stands: the band shows only while the board itself is out of sight
 const pane = { closedByPerson: false, isSeen: false, title: 'Session' }
@@ -284,7 +285,12 @@ const countFilesChanged = async ($: EngineInterface) => {
     tracked = [...lines(mine), ...lines(uncommitted)]
   }
 
-  // New files count only when made during the session: older untracked output is not this work
+  const files = new Set([...tracked, ...(await newUntracked($))])
+  await update($, activity, a => ({ ...a, filesChanged: files.size }))
+}
+
+// Untracked files made during the session: older untracked output is not this work
+const newUntracked = async ($: EngineInterface) => {
   const startedAt = (await $.session.usage()).startedAt
   const cwd = await $.session.cwd()
   const added: string[] = []
@@ -297,8 +303,52 @@ const countFilesChanged = async ($: EngineInterface) => {
       // Gone already: not counted
     }
   }
-  const files = new Set([...tracked, ...added])
-  await update($, activity, a => ({ ...a, filesChanged: files.size }))
+  return added
+}
+
+// What "landed" is measured against: the remote's default branch, else a local main or master
+const landingTarget = async ($: EngineInterface) => {
+  const originHead = (await git($, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']))?.trim()
+  for (const ref of [originHead, 'origin/main', 'origin/master', 'main', 'master']) {
+    if (ref && (await git($, ['rev-parse', '--verify', '--quiet', ref])) !== null) return ref
+  }
+  return null
+}
+
+// Whether the session can be closed without losing anything: commits not on the default branch (by patch,
+// so work rebased and pushed to main reads as landed), how many no remote holds, and uncommitted changes.
+// Measured against the last fetch: it never fetches, so work merged elsewhere shows once a fetch brings it in
+const checkLanding = async ($: EngineInterface) => {
+  const target = await landingTarget($)
+  if (!target) {
+    await update($, landing, () => null)
+    return
+  }
+  const cherry = await git($, ['cherry', target, 'HEAD'])
+  const changed = await git($, ['diff', '--name-only', 'HEAD'])
+  if (cherry === null || changed === null) {
+    return
+  }
+  const commits = lines(cherry).filter(l => l.startsWith('+')).length
+  const isRemote = target.startsWith('origin/')
+  const unpushed = isRemote && commits ? Number((await git($, ['rev-list', '--count', 'HEAD', '--not', '--remotes']))?.trim()) : 0
+  const uncommitted = new Set([...lines(changed), ...(await newUntracked($))]).size
+  const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}) }
+  await update($, landing, now => (JSON.stringify(now) === JSON.stringify(next) ? now : next))
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
+
+// What has not landed, in a few words; null when everything has
+const unlandedText = (l: Landing | null) => {
+  if (!l || (!l.commits && !l.uncommitted)) return null
+  const branch = l.target.replace(/^origin\//, '')
+  const parts: string[] = []
+  if (l.commits) {
+    parts.push(`${plural(l.commits, 'commit')} not on ${branch}${l.unpushed ? ` (${l.unpushed} unpushed)` : ''}`)
+  }
+  if (l.uncommitted) parts.push(`${plural(l.uncommitted, 'file')} uncommitted`)
+  return parts.join(' · ')
 }
 
 const filesLabel = (a: { edits: number; filesChanged?: number }) =>
@@ -371,6 +421,7 @@ const readBoard = async ($: EngineInterface) => ({
   working: await read($, issue),
   now: await read($, live),
   isExpanded: await read($, expanded),
+  landed: await read($, landing),
 })
 
 const LIMIT_SHORT: Record<string, string> = { five_hour: '5h', seven_day: 'week', spend_limit: 'spend' }
@@ -456,6 +507,8 @@ export const register: Register = on => {
   // This turn's request and what changed during it, read when the turn ends
   let request = ''
   let actions: string[] = []
+  // Rechecks whether the work has landed while no turn runs
+  let landingPoll: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -472,6 +525,10 @@ export const register: Register = on => {
     await settleUpcoming($, u => u.label.startsWith('Running:') && !u.taskId)
     await refreshSpend($)
     await markBase($)
+    void checkLanding($).catch(() => undefined)
+    // Work can land from another terminal while the session sits idle: look again now and then
+    landingPoll?.cancel()
+    landingPoll = $.clock.every(120000, () => void checkLanding($).catch(() => undefined))
     void prune($).catch(() => undefined)
     void $.ui.open({ id: PANE, title: pane.title })
 
@@ -501,6 +558,7 @@ export const register: Register = on => {
       await update($, upcoming, () => [])
       await update($, issue, () => null)
       await update($, live, () => null)
+      await checkLanding($).catch(() => undefined)
       await showNeedCount($)
     }
 
@@ -696,6 +754,7 @@ export const register: Register = on => {
       void $.clock.now().then(at => update($, live, l => (l ? { ...l, now: at } : l)))
       void refreshSpend($).catch(() => undefined)
       void countFilesChanged($).catch(() => undefined)
+      void checkLanding($).catch(() => undefined)
     })
 
     return next(e)
@@ -721,6 +780,7 @@ export const register: Register = on => {
     await update($, live, () => null)
     await retitle($)
     await countFilesChanged($).catch(() => undefined)
+    await checkLanding($).catch(() => undefined)
 
     const turnActions = actions
     actions = []
@@ -788,7 +848,10 @@ export const register: Register = on => {
     const hidden = b.log.length - shown.length
     const ctx = contextPercent(b.cost.context)
     const hasCost = b.cost.usd !== undefined || b.cost.isUnpriced || limit !== undefined || ctx !== undefined
-    const isEmpty = !b.working && !b.now && !b.waiting.length && !b.log.length && !b.next.length
+    const unlanded = unlandedText(b.landed)
+    // "Landed" is news only once the session has done something; what has not landed always is
+    const showsLanding = !!unlanded || (!!b.landed && (b.log.length > 0 || b.work.edits > 0 || b.work.commands > 0))
+    const isEmpty = !b.working && !b.now && !b.waiting.length && !b.log.length && !b.next.length && !showsLanding
     const w = b.working
     // Tokens processed are mostly cached context re-read each step: shown only where no cost is reported
     const tokens = (b.cost.tokens ?? 0) > 0 ? ` · ${tokenCount(b.cost.tokens ?? 0)} tokens processed` : ''
@@ -907,6 +970,30 @@ export const register: Register = on => {
           </Box>
         )}
 
+        {showsLanding && b.landed && (
+          <Box flexDirection="column">
+            {unlanded ? (
+              <Text wrap="wrap">
+                <Text bold color="yellow">
+                  ⚠ Not landed
+                </Text>
+                <Text color="yellow">
+                  {'  ·  '}
+                  {unlanded}
+                </Text>
+              </Text>
+            ) : (
+              <Text wrap="truncate-end">
+                <Text color="green">✓ Landed</Text>
+                <Text dimColor>
+                  {'  ·  '}
+                  all on {b.landed.target}, nothing uncommitted
+                </Text>
+              </Text>
+            )}
+          </Box>
+        )}
+
         {isEmpty && !b.now && (
           <Text dimColor wrap="wrap">
             Nothing yet. Name an issue (/issue #123) or start working, and the board fills in.
@@ -962,7 +1049,9 @@ export const register: Register = on => {
   // One line above the prompt while something is happening and the pane is out of sight
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const b = await readBoard($)
-    if (pane.isSeen || e.props.hasSurvey || (!b.now && !b.waiting.length)) {
+    // Idle with work that has not landed is worth a line too: it is what makes closing the session unsafe
+    const unlanded = b.log.length > 0 || b.work.edits > 0 || b.work.commands > 0 ? unlandedText(b.landed) : null
+    if (pane.isSeen || e.props.hasSurvey || (!b.now && !b.waiting.length && !unlanded)) {
       return next(e)
     }
     const { Box, Text } = $.ui.resolve(e)
@@ -991,6 +1080,7 @@ export const register: Register = on => {
               {` · ⚑ ${b.waiting.length > 1 ? `${b.waiting.length} need you: ` : ''}${first.label}`}
             </Text>
           )}
+          {unlanded && <Text color="yellow">{` · ⚠ Not landed: ${unlanded}`}</Text>}
           {b.cost.usd ? <Text dimColor>{` · ${money(b.cost.usd)}`}</Text> : null}
           {bandCtx !== undefined ? (
             <Text color={bandCtx >= 80 ? 'yellow' : undefined} dimColor={bandCtx < 80}>{` · ctx ${bandCtx}%`}</Text>
