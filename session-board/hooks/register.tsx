@@ -317,15 +317,25 @@ const landingTarget = async ($: EngineInterface) => {
 
 // Whether the session can be closed without losing anything: commits not on the default branch (by patch,
 // so work rebased and pushed to main reads as landed), how many no remote holds, and uncommitted changes.
-// Measured against the last fetch: it never fetches, so work merged elsewhere shows once a fetch brings it in
+// Measured against the last fetch: it never fetches, so work merged elsewhere shows once a fetch brings it in.
+// Checks start on a timer and at each turn's end without waiting for one another, so only the newest may answer:
+// one that looked while a merge was half done, then ran slow, must not overwrite the check made after it
+let landingChecks = 0
 const checkLanding = async ($: EngineInterface) => {
+  const check = ++landingChecks
   const target = await landingTarget($)
   if (!target) {
-    await update($, landing, () => null)
+    if (check === landingChecks) await update($, landing, () => null)
     return
   }
-  const cherry = await git($, ['cherry', target, 'HEAD'])
-  const changed = await git($, ['diff', '--name-only', 'HEAD'])
+  // git can fail for a moment (another git holds the index, or the machine is busy past the timeout): ask once
+  // more before leaving the last answer standing
+  let cherry = await git($, ['cherry', target, 'HEAD'])
+  let changed = await git($, ['diff', '--name-only', 'HEAD'])
+  if (cherry === null || changed === null) {
+    cherry = await git($, ['cherry', target, 'HEAD'])
+    changed = await git($, ['diff', '--name-only', 'HEAD'])
+  }
   if (cherry === null || changed === null) {
     return
   }
@@ -334,6 +344,9 @@ const checkLanding = async ($: EngineInterface) => {
   const unpushed = isRemote && commits ? Number((await git($, ['rev-list', '--count', 'HEAD', '--not', '--remotes']))?.trim()) : 0
   const uncommitted = new Set([...lines(changed), ...(await newUntracked($))]).size
   const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}) }
+  if (check !== landingChecks) {
+    return
+  }
   await update($, landing, now => (JSON.stringify(now) === JSON.stringify(next) ? now : next))
 }
 

@@ -16,6 +16,8 @@ let titles: string[] = []
 let copied = ''
 // What git answers in the test repository, by command line; a test may change any of them
 let gitAnswers: Record<string, string> = {}
+// A test's own answer to one git command line (it may come late); undefined leaves it to gitAnswers
+let gitOverride: ((line: string) => unknown) | undefined
 // When each untracked file was last written; unlisted files are new
 let mtimes: Record<string, number> = {}
 // Every model call the board made, and whether the account refuses Haiku 5.5
@@ -29,6 +31,7 @@ const world = (on: On, summary: (prompt: string) => object, store = new Map<stri
   titles = []
   copied = ''
   mtimes = {}
+  gitOverride = undefined
   modelCalls = []
   refuseNewest = false
   contextFill = {}
@@ -65,6 +68,8 @@ const world = (on: On, summary: (prompt: string) => object, store = new Map<stri
   on('process.run', (_$, e) => {
     const line = e.argv.join(' ')
     const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }) as never
+    const own = gitOverride?.(line)
+    if (own !== undefined) return own as never
     if (line in gitAnswers) return ok(gitAnswers[line] ?? '')
     if (line.startsWith('gh issue view 57')) {
       return ok(JSON.stringify({ number: 57, title: 'Login fails after password reset', body: 'Users get a 500 after resetting their password. Expected: they can sign in.', state: 'OPEN', url: 'https://github.com/acme/app/issues/57' }))
@@ -349,6 +354,31 @@ test('says what has not landed, so the session can be closed without asking', as
   expect(await ui.find({ text: /⚠ Not landed/ })).toBeUndefined()
   expect(await ui.find({ text: /✓ Landed/ })).toBeDefined()
   expect(await ui.find({ text: /all on origin\/main, nothing uncommitted/ })).toBeDefined()
+})
+
+test('a slow check that looked mid-merge does not overwrite the check made after it', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = ''
+  gitAnswers['git diff --name-only HEAD'] = ''
+  gitAnswers['git ls-files --others --exclude-standard'] = ''
+  // The first look at the working tree is answered late, with what a merge had half written; later looks are clean
+  let diffs = 0
+  gitOverride = line => {
+    if (line !== 'git diff --name-only HEAD') return undefined
+    const stdout = diffs++ === 0 ? 'a.ts\nb.ts\nc.ts\nd.ts\ne.ts\nf.ts\n' : ''
+    const answer = { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    return diffs === 1 ? new Promise(r => setTimeout(() => r(answer), 150)) : answer
+  }
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+
+  await $.turn.start({ text: 'merge it', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git merge feature', description: 'Merge the branch' })
+  await $.turn.complete(ended('Merged.'))
+  await settle()
+  expect(await ui.find({ text: /6 files uncommitted/ })).toBeUndefined()
+  expect(await ui.find({ text: /✓ Landed/ })).toBeDefined()
 })
 
 test('the band says what has not landed while idle and the pane is out of sight', async ($, on) => {
