@@ -707,3 +707,48 @@ test('shows how full the context window is, in the footer and the band', async (
   const near = await ui.find({ type: 'Text', text: /^Context ▓▓▓▓▓▓▓░ 85%/ })
   expect(near?.props.color).toBe('yellow')
 })
+
+test('a merge and push inside a turn read as landed as soon as the command ends, with when it was checked', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ aaa111\n'
+  gitAnswers['git rev-list --count HEAD --not --remotes'] = '0\n'
+  gitAnswers['git diff --name-only HEAD'] = ''
+  gitAnswers['git ls-files --others --exclude-standard'] = ''
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+
+  await $.turn.start({ text: 'land it', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix', description: 'Commit the fix' })
+  await settle()
+  expect(await ui.find({ text: /1 commit not on main/ })).toBeDefined()
+  expect(await ui.find({ text: /checked \d+:\d\d/ })).toBeDefined()
+
+  // The turn is still running: no turn end and no timer has come round, only the command that landed it
+  gitAnswers['git cherry origin/main HEAD'] = '- aaa111\n'
+  await $.tool.call({ tool: 'Bash', command: 'git merge feature && git push', description: 'Merge and push' })
+  await settle()
+  expect(await ui.find({ text: /⚠ Not landed/ })).toBeUndefined()
+  expect(await ui.find({ text: /✓ Landed/ })).toBeDefined()
+})
+
+test('an answer git has stopped renewing says so instead of standing as fresh', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ aaa111\n'
+  gitAnswers['git rev-list --count HEAD --not --remotes'] = '0\n'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  await $.turn.start({ text: 'commit it', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix', description: 'Commit the fix' })
+  await settle()
+  expect(await ui.find({ text: /1 commit not on main/ })).toBeDefined()
+
+  gitOverride = line =>
+    line === 'git cherry origin/main HEAD'
+      ? { value: { exitCode: 128, stdout: '', stderr: 'fatal', isStdoutTruncated: false, isStderrTruncated: false } }
+      : undefined
+  await $.tool.call({ tool: 'Bash', command: 'git push', description: 'Push' })
+  await settle()
+  expect(await ui.find({ text: /git has not answered since \d+:\d\d/ })).toBeDefined()
+})

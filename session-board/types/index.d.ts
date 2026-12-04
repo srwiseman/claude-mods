@@ -8,7 +8,9 @@ export type Upcoming = { id: string; label: string; at?: number; taskId?: string
 // Whether this session's work is safe to walk away from: commits HEAD holds that the default branch does not
 // (a patch already there counts as landed), how many of those no remote has, and changes not yet committed.
 // target: what it was measured against (origin/main); unpushed is absent where there is no remote to push to
-export type Landing = { target: string; commits: number; unpushed?: number; uncommitted: number }
+// `at` is when it was measured and `where` the directory it was measured in; `missed` marks an answer git has
+// since failed to renew.
+export type Landing = { target: string; commits: number; unpushed?: number; uncommitted: number; at: number; where: string; missed?: boolean }
 export type Need = { id: string; label: string; at: number }
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 // usd as /cost totals it; tokens summed from each turn, so a setup that reports no price still shows use

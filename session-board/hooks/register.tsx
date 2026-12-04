@@ -318,14 +318,21 @@ const landingTarget = async ($: EngineInterface) => {
 // Whether the session can be closed without losing anything: commits not on the default branch (by patch,
 // so work rebased and pushed to main reads as landed), how many no remote holds, and uncommitted changes.
 // Measured against the last fetch: it never fetches, so work merged elsewhere shows once a fetch brings it in.
-// Checks start on a timer and at each turn's end without waiting for one another, so only the newest may answer:
-// one that looked while a merge was half done, then ran slow, must not overwrite the check made after it
+// Checks start on a timer, after each command and at each turn's end without waiting for one another, so an older
+// check never answers over a newer one: one that looked while a merge was half done, then ran slow, must not
+// overwrite the check made after it. (Not "only the newest may answer": with checks starting every few seconds
+// on a busy machine, each was overtaken before it finished and none answered at all.)
 let landingChecks = 0
+let landingAnswered = 0
 const checkLanding = async ($: EngineInterface) => {
   const check = ++landingChecks
+  const where = await $.session.cwd()
   const target = await landingTarget($)
   if (!target) {
-    if (check === landingChecks) await update($, landing, () => null)
+    if (check > landingAnswered) {
+      landingAnswered = check
+      await update($, landing, () => null)
+    }
     return
   }
   // git can fail for a moment (another git holds the index, or the machine is busy past the timeout): ask once
@@ -337,17 +344,33 @@ const checkLanding = async ($: EngineInterface) => {
     changed = await git($, ['diff', '--name-only', 'HEAD'])
   }
   if (cherry === null || changed === null) {
+    // git did not answer: the last answer stands, marked as old so it is not read as fresh
+    if (check > landingAnswered) await update($, landing, now => (now && !now.missed ? { ...now, missed: true } : now))
     return
   }
   const commits = lines(cherry).filter(l => l.startsWith('+')).length
   const isRemote = target.startsWith('origin/')
   const unpushed = isRemote && commits ? Number((await git($, ['rev-list', '--count', 'HEAD', '--not', '--remotes']))?.trim()) : 0
   const uncommitted = new Set([...lines(changed), ...(await newUntracked($))]).size
-  const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}) }
-  if (check !== landingChecks) {
+  if (check < landingAnswered) {
     return
   }
-  await update($, landing, now => (JSON.stringify(now) === JSON.stringify(next) ? now : next))
+  landingAnswered = check
+  const at = await $.clock.now()
+  const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}), at, where }
+  // Redrawn when the facts change or the minute shown does, not at every look
+  const facts = (l: Landing | null) => l && JSON.stringify([l.target, l.commits, l.unpushed, l.uncommitted, l.where, !!l.missed, clockTime(l.at)])
+  await update($, landing, now => (facts(now) === facts(next) ? now : next))
+}
+
+// When the answer on show was measured, so an old one is never taken for a fresh one
+const checkedText = (l: Landing) => (l.missed ? `git has not answered since ${clockTime(l.at)}` : `checked ${clockTime(l.at)}`)
+
+// The whole measurement in a sentence, for /board: where it looked, against what, and what it found
+const landingReport = (l: Landing | null) => {
+  if (!l) return 'Landing: nothing to measure against here (no main or master branch found).'
+  const found = unlandedText(l) ?? `all on ${l.target}, nothing uncommitted`
+  return `Landing: ${unlandedText(l) ? 'not landed' : 'landed'}: ${found}. Measured in ${l.where} against ${l.target}, ${checkedText(l)}.`
 }
 
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
@@ -596,8 +619,10 @@ export const register: Register = on => {
   on('command.run', { command: 'board' }, async $ => {
     pane.closedByPerson = false
     await $.ui.open({ id: PANE, title: pane.title })
+    // Asked for by hand, so look again now and say what was measured: the way to tell a wrong answer from an old one
+    await checkLanding($).catch(() => undefined)
 
-    return { text: 'Session board opened.' }
+    return { text: `Session board opened. ${landingReport(await read($, landing))}` }
   })
 
   on('command.run', { command: 'issue' }, async ($, e) => {
@@ -747,6 +772,11 @@ export const register: Register = on => {
       }
       // The call went ahead or was refused: any dialog for it is answered
       await dropNeeds($, n => n.id === id || n.id === `perm:${e.tool}`)
+      // A command can land the work (a merge, a push) or move the session (into or out of a worktree): look as
+      // soon as it has finished, whatever the timers are doing
+      if (isMain && (e.tool === 'Bash' || e.tool === 'EnterWorktree' || e.tool === 'ExitWorktree')) {
+        void checkLanding($).catch(() => undefined)
+      }
     }
   })
 
@@ -994,13 +1024,17 @@ export const register: Register = on => {
                   {'  ·  '}
                   {unlanded}
                 </Text>
+                <Text dimColor>
+                  {'  ·  '}
+                  {checkedText(b.landed)}
+                </Text>
               </Text>
             ) : (
               <Text wrap="truncate-end">
                 <Text color="green">✓ Landed</Text>
                 <Text dimColor>
                   {'  ·  '}
-                  all on {b.landed.target}, nothing uncommitted
+                  all on {b.landed.target}, nothing uncommitted · {checkedText(b.landed)}
                 </Text>
               </Text>
             )}
