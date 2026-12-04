@@ -306,6 +306,51 @@ const newUntracked = async ($: EngineInterface) => {
   return added
 }
 
+// Whether the session sits in the repository's main checkout, which other sessions and the person may be using
+// too, and not in a worktree of its own; null where git cannot say. Asked once a directory.
+const sharedByCwd = new Map<string, boolean>()
+const isSharedCheckout = async ($: EngineInterface) => {
+  const cwd = await $.session.cwd()
+  const known = sharedByCwd.get(cwd)
+  if (known !== undefined) return known
+  const dirs = lines(await git($, ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir']))
+  if (dirs.length !== 2) return null
+  sharedByCwd.set(cwd, dirs[0] === dirs[1])
+  return dirs[0] === dirs[1]
+}
+
+// In a shared checkout the session's own work is what appeared while its own tool calls ran: the commit a call
+// made (or merged in) and the files it left changed. What was there before, and what another session or the
+// person adds between calls, is not this session's to land. Paths are from the repository's root, so a `cd`
+// during the call changes nothing.
+type Snap = { head: string; dirty: string[] }
+const dirtyFiles = async ($: EngineInterface) => {
+  const changed = await git($, ['diff', '--name-only', 'HEAD'])
+  const others = await git($, ['ls-files', '--others', '--exclude-standard', '--full-name'])
+  return changed === null || others === null ? null : [...lines(changed), ...lines(others)]
+}
+const snapshot = async ($: EngineInterface): Promise<Snap | null> => {
+  if ((await isSharedCheckout($)) !== true) return null
+  const head = (await git($, ['rev-parse', 'HEAD']))?.trim()
+  const dirty = await dirtyFiles($)
+  return head && dirty ? { head, dirty } : null
+}
+const claim = async ($: EngineInterface, before: Snap | null) => {
+  const after = before && (await snapshot($))
+  if (!before || !after) return
+  const commits = after.head === before.head ? [] : lines(await git($, ['rev-list', `${before.head}..${after.head}`]))
+  const was = new Set(before.dirty)
+  const files = after.dirty.filter(f => !was.has(f))
+  if (!commits.length && !files.length) return
+  await update($, activity, a => ({
+    ...a,
+    ownCommits: [...new Set([...(a.ownCommits ?? []), ...commits])].slice(-500),
+    ownFiles: [...new Set([...(a.ownFiles ?? []), ...files])].slice(-2000),
+  }))
+  await save($)
+}
+const CHANGES_FILES = new Set(['Bash', 'Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
+
 // What "landed" is measured against: the remote's default branch, else a local main or master
 const landingTarget = async ($: EngineInterface) => {
   const originHead = (await git($, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']))?.trim()
@@ -348,18 +393,36 @@ const checkLanding = async ($: EngineInterface) => {
     if (check > landingAnswered) await update($, landing, now => (now && !now.missed ? { ...now, missed: true } : now))
     return
   }
-  const commits = lines(cherry).filter(l => l.startsWith('+')).length
   const isRemote = target.startsWith('origin/')
-  const unpushed = isRemote && commits ? Number((await git($, ['rev-list', '--count', 'HEAD', '--not', '--remotes']))?.trim()) : 0
-  const uncommitted = new Set([...lines(changed), ...(await newUntracked($))]).size
+  const notOnTarget = lines(cherry)
+    .filter(l => l.startsWith('+'))
+    .map(l => l.slice(1).trim())
+  // The main checkout holds other people's work too: there, count this session's own (see claim)
+  const own = (await isSharedCheckout($)) === true
+  let commits = notOnTarget.length
+  let unpushed = 0
+  let uncommitted = 0
+  if (own) {
+    const mine = await read($, activity)
+    const myCommits = new Set(mine.ownCommits ?? [])
+    commits = notOnTarget.filter(sha => myCommits.has(sha)).length
+    if (isRemote && commits) {
+      unpushed = lines(await git($, ['rev-list', 'HEAD', '--not', '--remotes'])).filter(sha => myCommits.has(sha)).length
+    }
+    const dirty = new Set((await dirtyFiles($)) ?? lines(changed))
+    uncommitted = (mine.ownFiles ?? []).filter(f => dirty.has(f)).length
+  } else {
+    unpushed = isRemote && commits ? Number((await git($, ['rev-list', '--count', 'HEAD', '--not', '--remotes']))?.trim()) : 0
+    uncommitted = new Set([...lines(changed), ...(await newUntracked($))]).size
+  }
   if (check < landingAnswered) {
     return
   }
   landingAnswered = check
   const at = await $.clock.now()
-  const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}), at, where }
+  const next: Landing = { target, commits, uncommitted, ...(isRemote ? { unpushed: Number.isFinite(unpushed) ? unpushed : 0 } : {}), at, where, ...(own ? { own } : {}) }
   // Redrawn when the facts change or the minute shown does, not at every look
-  const facts = (l: Landing | null) => l && JSON.stringify([l.target, l.commits, l.unpushed, l.uncommitted, l.where, !!l.missed, clockTime(l.at)])
+  const facts = (l: Landing | null) => l && JSON.stringify([l.target, l.commits, l.unpushed, l.uncommitted, l.where, !!l.missed, !!l.own, clockTime(l.at)])
   await update($, landing, now => (facts(now) === facts(next) ? now : next))
 }
 
@@ -369,7 +432,7 @@ const checkedText = (l: Landing) => (l.missed ? `git has not answered since ${cl
 // The whole measurement in a sentence, for /board: where it looked, against what, and what it found
 const landingReport = (l: Landing | null) => {
   if (!l) return 'Landing: nothing to measure against here (no main or master branch found).'
-  const found = unlandedText(l) ?? `all on ${l.target}, nothing uncommitted`
+  const found = (unlandedText(l) ?? `all on ${l.target}, nothing uncommitted`) + (l.own ? " (this session's own work only: the checkout is shared)" : '')
   return `Landing: ${unlandedText(l) ? 'not landed' : 'landed'}: ${found}. Measured in ${l.where} against ${l.target}, ${checkedText(l)}.`
 }
 
@@ -693,8 +756,12 @@ export const register: Register = on => {
       await putUpcoming($, { id, label: `Running: ${oneLine(e.description ?? e.command, 50)}` })
     }
 
+    // What the checkout held before the call, to tell this session's changes from anyone else's (a subagent's
+    // calls are this session's too)
+    const before = CHANGES_FILES.has(e.tool) ? await snapshot($).catch(() => null) : null
     try {
       const ran = await next(e)
+      await claim($, before).catch(() => undefined)
       if (ran.deny !== undefined || ran.isError) {
         // A background command that never started leaves no Up next line
         await settleUpcoming($, u => u.id === id && !u.taskId)
@@ -1034,7 +1101,7 @@ export const register: Register = on => {
                 <Text color="green">✓ Landed</Text>
                 <Text dimColor>
                   {'  ·  '}
-                  all on {b.landed.target}, nothing uncommitted · {checkedText(b.landed)}
+                  {b.landed.own ? 'this session’s work is all' : 'all'} on {b.landed.target}, nothing uncommitted · {checkedText(b.landed)}
                 </Text>
               </Text>
             )}

@@ -752,3 +752,52 @@ test('an answer git has stopped renewing says so instead of standing as fresh', 
   await settle()
   expect(await ui.find({ text: /git has not answered since \d+:\d\d/ })).toBeDefined()
 })
+
+test("in the main checkout, another session's commits and files are not this session's to land", async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  const ok = (stdout: string) => ({ value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+  // The repository's main checkout, where someone else has an unpushed commit and a changed file already
+  gitAnswers['git rev-parse --path-format=absolute --git-dir --git-common-dir'] = '/repo/.git\n/repo/.git\n'
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ other1\n'
+  gitAnswers['git diff --name-only HEAD'] = 'theirs.ts\n'
+  gitAnswers['git ls-files --others --exclude-standard --full-name'] = ''
+  gitAnswers['git rev-list HEAD --not --remotes'] = 'other1\n'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+
+  await $.turn.start({ text: 'look around', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'ls', description: 'List the files' })
+  await settle()
+  expect(await ui.find({ text: /⚠ Not landed/ })).toBeUndefined()
+  expect(await ui.find({ text: /this session’s work is all on origin\/main/ })).toBeDefined()
+
+  // This session's own command commits one change and leaves another file edited
+  // (the first look at HEAD is before the command runs, every later one after it)
+  let heads = 0
+  gitOverride = line => {
+    if (line === 'git rev-parse HEAD') return ok(heads++ === 0 ? 'abc123\n' : 'new999\n')
+    if (line === 'git diff --name-only HEAD') return ok(heads < 2 ? 'theirs.ts\n' : 'theirs.ts\nmine.ts\n')
+    if (line === 'git rev-list abc123..new999') return ok('new999\n')
+    if (line === 'git cherry origin/main HEAD') return ok(heads < 2 ? '+ other1\n' : '+ other1\n+ new999\n')
+    if (line === 'git rev-list HEAD --not --remotes') return ok(heads < 2 ? 'other1\n' : 'other1\nnew999\n')
+    return undefined
+  }
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix && touch mine.ts', description: 'Commit the fix' })
+  await settle()
+  expect(await ui.find({ text: /1 commit not on main \(1 unpushed\) · 1 file uncommitted/ })).toBeDefined()
+})
+
+test('in a worktree of its own, everything on the checkout is the session’s to land', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  gitAnswers['git rev-parse --path-format=absolute --git-dir --git-common-dir'] = '/repo/.git/worktrees/fix\n/repo/.git\n'
+  gitAnswers['git rev-parse --verify --quiet origin/main'] = 'def456\n'
+  gitAnswers['git cherry origin/main HEAD'] = '+ aaa111\n+ ccc333\n'
+  gitAnswers['git rev-list --count HEAD --not --remotes'] = '0\n'
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  await $.turn.start({ text: 'commit it', turnId: 't1' })
+  await $.tool.call({ tool: 'Bash', command: 'git commit -am fix', description: 'Commit the fix' })
+  await settle()
+  expect(await ui.find({ text: /2 commits not on main · 3 files uncommitted/ })).toBeDefined()
+})
