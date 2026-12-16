@@ -20,6 +20,11 @@
       "name": "workstreams-board",
       "source": "./workstreams-board",
       "description": "A live pane for a workstreams round: each stack layer's place in the review loop, its CI, threads, agents and collisions"
+    },
+    {
+      "name": "inline-images",
+      "source": "./inline-images",
+      "description": "Draws the PNGs Claude reads or sends you inline in the terminal transcript"
     }
   ]
 }

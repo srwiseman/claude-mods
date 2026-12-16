@@ -1,0 +1,11 @@
+{
+  "name": "inline-images",
+  "version": "0.1.0",
+  "description": "Draws the PNGs Claude reads or sends you inline in the terminal transcript, in place of the one-line [image] reference",
+  "author": {
+    "name": "srwiseman",
+    "url": "https://github.com/srwiseman"
+  },
+  "homepage": "https://github.com/srwiseman/claude-mods/tree/main/inline-images",
+  "license": "MIT"
+}
