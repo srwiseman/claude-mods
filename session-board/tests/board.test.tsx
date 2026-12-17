@@ -864,3 +864,21 @@ test('the band above the prompt names the project', async ($, on) => {
   const band = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'AbovePrompt', props: BAND })
   expect(await band.find({ text: /repo · / })).toBeDefined()
 })
+
+test('a session joined part-way gets its gist from the conversation right away, not after the next turn', async ($, on) => {
+  let sent = ''
+  world(on, prompt => ((sent = prompt), { gist: 'Adding a dark mode to the settings screen' }))
+  on('session.messages', () => ({
+    value: [
+      { role: 'user', content: [{ type: 'text', text: 'please add dark mode to settings <system-reminder>secret context</system-reminder>' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Looking at the settings screen.' }, { type: 'tool_use', id: 'x', name: 'Read', input: {} }] },
+    ],
+  }) as never)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await settle()
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  expect(await ui.find({ type: 'Text', text: /^Adding a dark mode to the settings screen$/ })).toBeDefined()
+  expect(sent).toContain('Person: please add dark mode to settings')
+  expect(sent).toContain('Assistant: Looking at the settings screen.')
+  expect(sent.includes('secret context')).toBe(false)
+})

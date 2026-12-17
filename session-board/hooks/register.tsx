@@ -596,7 +596,59 @@ Reply with JSON only, no prose: {"done": [...], "ask": ..., "gist": ...}
 
 "ask": if the final message asks the user to answer, decide, approve or do something, that ask as a to-do of at most 9 words starting with a verb, like "Decide: install mod as plugin or env var?". Otherwise null.
 
-"gist": what the whole session is working toward, as one plain sentence of at most 14 words that someone who never saw the code understands at a glance. Name the goal, not the steps or files. Good: "Making the session sidebar show the project and a plain summary of the work". Bad: "Editing register.tsx and running tests". Keep the current one word for word unless the work's focus has clearly changed or it was not yet known.`
+"gist": ${GIST_RULE} Keep the current one word for word unless the work's focus has clearly changed or it was not yet known.`
+
+const GIST_RULE = `one plain sentence of at most 14 words saying what the whole session is working toward, that someone who never saw the code understands at a glance. Name the goal, not the steps or files. Good: "Making the session sidebar show the project and a plain summary of the work". Bad: "Editing register.tsx and running tests".`
+
+const GIST_PROMPT = (talk: string) => `Below is the recent part of a conversation between a person and an AI coding assistant.
+
+${talk}
+
+Reply with JSON only, no prose: {"gist": ${GIST_RULE} Use null if the conversation has not said what the work is yet.}`
+
+// The conversation's own words, newest last: what the person asked and what Claude answered, no tool traffic
+const recentTalk = async ($: EngineInterface) => {
+  const messages = await $.session.messages({ as: 'api', last: 80 }).catch(() => null)
+  if (!Array.isArray(messages)) return ''
+  return messages
+    .map(m => {
+      const text = (m.content as readonly { type: string; text?: string }[])
+        .filter(b => b.type === 'text' && b.text)
+        .map(b => b.text ?? '')
+        .join(' ')
+        .replace(/<([a-z-]+)[^>]*>[\s\S]*?<\/\1>/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      return text ? `${m.role === 'user' ? 'Person' : 'Assistant'}: ${text.slice(0, 600)}` : ''
+    })
+    .filter(Boolean)
+    .join('\n')
+    .slice(-6000)
+}
+
+// A session the board joined part-way (a reload, an update, a resume from before gists) has no gist until a turn
+// ends: write one now from the conversation so far. One at a time; a turn's own summary takes over after.
+let isFillingGist = false
+const fillGist = async ($: EngineInterface) => {
+  if (isFillingGist || (await read($, gist))) return
+  isFillingGist = true
+  try {
+    const talk = await recentTalk($)
+    if (!talk) return
+    const reply = await ask($, GIST_PROMPT(talk))
+    if (reply === null) return
+    const json = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1)) as { gist?: unknown }
+    if (typeof json.gist === 'string' && json.gist.trim()) {
+      const fresh = oneLine(json.gist, 120)
+      await update($, gist, now => now ?? fresh)
+      await save($)
+    }
+  } catch {
+    // No usable answer: the turn's end tries again
+  } finally {
+    isFillingGist = false
+  }
+}
 
 type TurnSummary = { done: string[]; ask: string | null; gist?: string }
 
@@ -650,6 +702,7 @@ export const register: Register = on => {
     })
     await restore($)
     await findProject($).catch(() => undefined)
+    void fillGist($)
     // Background lines from before task ids were tracked can never be matched to their notice
     await settleUpcoming($, u => u.label.startsWith('Running:') && !u.taskId)
     await refreshSpend($)
@@ -900,6 +953,7 @@ export const register: Register = on => {
     const now = await $.clock.now()
     await settleUpcoming($, u => u.at !== undefined && u.at <= now)
     await update($, live, () => ({ startedAt: now, now, request: oneLine(e.text, 70), steps: [], edits: 0, commands: 0 }))
+    void fillGist($)
     await retitle($)
     ticker?.cancel()
     ticker = $.clock.every(15000, () => {
