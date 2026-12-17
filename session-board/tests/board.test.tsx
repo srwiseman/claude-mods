@@ -801,3 +801,66 @@ test('in a worktree of its own, everything on the checkout is the session’s to
   await settle()
   expect(await ui.find({ text: /2 commits not on main · 3 files uncommitted/ })).toBeDefined()
 })
+
+test('a dialog answered mid-turn stops needing you as soon as its call runs', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  on('tool.run', () => ({ result: {} }) as never)
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  await $.turn.start({ text: 'deploy it', turnId: 't1' })
+  await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'npm run deploy' } } as never)
+  await $.classic.Notification({ message: 'Claude needs your permission to use Bash', notification_type: 'permission_prompt' })
+  expect(await ui.find({ text: /NEEDS YOU/ })).toBeDefined()
+  // Approved: the command starts (and may run for minutes); the turn is still going
+  await $.tool.run({ tool: 'Bash', command: 'npm run deploy' } as never)
+  expect(await ui.find({ text: /NEEDS YOU/ })).toBeUndefined()
+  expect(titles[titles.length - 1]).toBe('Session · working')
+})
+
+test('a dialog notice left over from the last turn is gone when the next begins', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  await $.classic.Notification({ message: 'Claude needs your permission to use Bash', notification_type: 'permission_prompt' })
+  await $.turn.start({ text: 'carry on', turnId: 't2' })
+  expect(await ui.find({ text: /NEEDS YOU/ })).toBeUndefined()
+})
+
+test('the board names the project and says in plain words what the session is about', async ($, on) => {
+  const stored = new Map<string, unknown>()
+  let sent = ''
+  let gist = 'Fixing sign-in so people can log in after resetting a password'
+  world(on, prompt => ((sent = prompt), { done: ['Fixed the login bug'], ask: null, gist }), stored)
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'Pane', props: PANE, requestId: 'session-board' })
+  // The repository's folder, known from the start
+  expect(await ui.find({ type: 'Text', text: /^repo$/ })).toBeDefined()
+
+  await $.turn.start({ text: 'fix the login bug', turnId: 't1' })
+  await $.turn.complete(ended('Fixed it.'))
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /^Fixing sign-in so people can log in after resetting a password$/ })).toBeDefined()
+  expect((stored.get('board:session-1') as { gist?: string }).gist).toBe(gist)
+
+  // The next turn is shown the gist, and a reply without one keeps it
+  gist = ''
+  await $.turn.start({ text: 'and add a test', turnId: 't2' })
+  await $.turn.complete(ended('Added.', 't2'))
+  await settle()
+  expect(sent).toContain('Fixing sign-in so people can log in')
+  expect(await ui.find({ type: 'Text', text: /^Fixing sign-in/ })).toBeDefined()
+
+  // The copied summary leads with both
+  await $.ui.press({ plugin: 'session-board', key: 'copy' })
+  expect(copied.split('\n')[0]).toBe('repo: Fixing sign-in so people can log in after resetting a password')
+
+  // Forgotten on /clear
+  await $.session.end({ reason: 'clear', sessionId: 'session-1', resume: {} } as never)
+  expect(await ui.find({ type: 'Text', text: /^Fixing sign-in/ })).toBeUndefined()
+})
+
+test('the band above the prompt names the project', async ($, on) => {
+  world(on, () => ({ done: [], ask: null }))
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.turn.start({ text: 'fix it', turnId: 't1' })
+  const band = await $.ui.mount({ plugin: 'session-board', surface: 'terminal', component: 'AbovePrompt', props: BAND })
+  expect(await band.find({ text: /repo · / })).toBeDefined()
+})

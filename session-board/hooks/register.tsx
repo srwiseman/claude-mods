@@ -26,6 +26,9 @@ const issue = atom({ plugin: 'session-board', key: 'issue' } as const, null as I
 const live = atom({ plugin: 'session-board', key: 'live' } as const, null as Live | null)
 const expanded = atom({ plugin: 'session-board', key: 'isExpanded' } as const, false)
 const landing = atom({ plugin: 'session-board', key: 'landing' } as const, null as Landing | null)
+// The project the session is in (its repository's folder name), and a plain sentence of what the session is about
+const project = atom({ plugin: 'session-board', key: 'project' } as const, null as string | null)
+const gist = atom({ plugin: 'session-board', key: 'gist' } as const, null as string | null)
 
 // Where the pane stands: the band shows only while the board itself is out of sight
 const pane = { closedByPerson: false, isSeen: false, title: 'Session' }
@@ -64,13 +67,14 @@ const clockTime = (ms: number) => {
 // The log outlives the process: saved per session in the store, restored when the session comes back
 const STORE_PREFIX = 'board:'
 const KEEP_DAYS = 30
-type Saved = { done: Done[]; activity: Activity; issue?: Issue | null; savedAt: number }
+type Saved = { done: Done[]; activity: Activity; issue?: Issue | null; gist?: string | null; savedAt: number }
 
 const save = async ($: EngineInterface) => {
   const saved: Saved = {
     done: await read($, done),
     activity: await read($, activity),
     issue: await read($, issue),
+    gist: await read($, gist),
     savedAt: await $.clock.now(),
   }
   await $.store.set(STORE_PREFIX + (await $.session.id()), saved)
@@ -81,6 +85,9 @@ const restore = async ($: EngineInterface) => {
   if (saved && (await read($, done)).length === 0) {
     await update($, done, () => saved.done)
     await update($, activity, () => saved.activity)
+  }
+  if (saved?.gist && !(await read($, gist))) {
+    await update($, gist, () => saved.gist ?? null)
   }
   if (saved?.issue && !isBrokenIssue(saved.issue) && !(await read($, issue))) {
     await update($, issue, () => saved.issue ?? null)
@@ -217,6 +224,15 @@ const learnIssue = async ($: EngineInterface, text: string, ref: IssueRef | null
     }
   })
   await save($)
+}
+
+// The project's name as the person knows it: the repository's folder (the main checkout's, from a worktree), else
+// the session's own folder
+const baseName = (path: string) => path.replace(/\/+$/, '').split('/').pop() || null
+const findProject = async ($: EngineInterface) => {
+  const repo = await $.session.repo().catch(() => null)
+  const name = baseName(repo?.root ?? (await $.session.cwd()))
+  await update($, project, now => (now === name ? now : name))
 }
 
 // Reads the running cost straight from the engine, not only when it says the cost moved
@@ -495,7 +511,12 @@ const summaryText = async ($: EngineInterface) => {
   const log = await read($, done)
   const work = await read($, activity)
   const cost = await read($, spend)
+  const where = await read($, project)
+  const about = await read($, gist)
   const lines: string[] = []
+  if (where || about) {
+    lines.push([where, about].filter(Boolean).join(': '), '')
+  }
   if (working) {
     lines.push(`${working.key}${working.title ? ` ${working.title}` : ''}${working.url ? ` (${working.url})` : ''}`)
     if (working.pr) lines.push(`PR #${working.pr.number}: ${working.pr.url}`)
@@ -521,6 +542,8 @@ const readBoard = async ($: EngineInterface) => ({
   now: await read($, live),
   isExpanded: await read($, expanded),
   landed: await read($, landing),
+  where: await read($, project),
+  about: await read($, gist),
 })
 
 const LIMIT_SHORT: Record<string, string> = { five_hour: '5h', seven_day: 'week', spend_limit: 'spend' }
@@ -550,7 +573,7 @@ const mentions = (text: string, u: Upcoming) => {
   )
 }
 
-const TURN_PROMPT = (request: string, actions: string[], message: string, logged: Done[]) => `You keep a running log, for a non-programmer, of what an AI coding assistant accomplished in a session.
+const TURN_PROMPT = (request: string, actions: string[], message: string, logged: Done[], gistNow: string | null) => `You keep a running log, for a non-programmer, of what an AI coding assistant accomplished in a session.
 
 The user's request this turn:
 ${request || '(none: the assistant continued on its own)'}
@@ -564,13 +587,18 @@ ${message.slice(-3000)}
 Already in the log (never repeat or restate these):
 ${logged.length ? logged.map(d => `- ${d.text}`).join('\n') : '(empty)'}
 
-Reply with JSON only, no prose: {"done": [...], "ask": ...}
+What the session is about so far:
+${gistNow ?? '(not yet known)'}
+
+Reply with JSON only, no prose: {"done": [...], "ask": ..., "gist": ...}
 
 "done": 0 to 2 results of THIS turn. Each is one past-tense sentence of at most 12 words saying what now exists or works and why it matters, in plain words anyone understands. Describe outcomes, never commands, file names, commit ids or test counts. Good: "Published the mod to GitHub so it installs on any machine". Bad: "Ran git push", "Edited register.tsx". Only things actually finished. Use [] when the turn only answered a question, investigated, or failed.
 
-"ask": if the final message asks the user to answer, decide, approve or do something, that ask as a to-do of at most 9 words starting with a verb, like "Decide: install mod as plugin or env var?". Otherwise null.`
+"ask": if the final message asks the user to answer, decide, approve or do something, that ask as a to-do of at most 9 words starting with a verb, like "Decide: install mod as plugin or env var?". Otherwise null.
 
-type TurnSummary = { done: string[]; ask: string | null }
+"gist": what the whole session is working toward, as one plain sentence of at most 14 words that someone who never saw the code understands at a glance. Name the goal, not the steps or files. Good: "Making the session sidebar show the project and a plain summary of the work". Bad: "Editing register.tsx and running tests". Keep the current one word for word unless the work's focus has clearly changed or it was not yet known.`
+
+type TurnSummary = { done: string[]; ask: string | null; gist?: string }
 
 // What the turn achieved and what it asks of the person, from one small model call
 const summarizeTurn = async (
@@ -580,13 +608,14 @@ const summarizeTurn = async (
   message: string,
 ): Promise<TurnSummary> => {
   const logged = (await read($, done)).slice(-15)
-  const reply = await ask($, TURN_PROMPT(request.slice(0, 1500), actions.slice(-40), message, logged))
+  const reply = await ask($, TURN_PROMPT(request.slice(0, 1500), actions.slice(-40), message, logged, await read($, gist)))
   if (reply !== null) {
     try {
       const json = JSON.parse(reply.slice(reply.indexOf('{'), reply.lastIndexOf('}') + 1)) as Partial<TurnSummary>
       return {
         done: (Array.isArray(json.done) ? json.done : []).map(d => oneLine(d, 100)).filter(Boolean).slice(0, 2),
         ask: typeof json.ask === 'string' && json.ask.trim() ? oneLine(json.ask, 70) : null,
+        ...(typeof json.gist === 'string' && json.gist.trim() ? { gist: oneLine(json.gist, 120) } : {}),
       }
     } catch {
       // Fall through to the plain fallback below
@@ -620,6 +649,7 @@ export const register: Register = on => {
       argumentHint: '<#123 | ENG-42 | link | text | clear>',
     })
     await restore($)
+    await findProject($).catch(() => undefined)
     // Background lines from before task ids were tracked can never be matched to their notice
     await settleUpcoming($, u => u.label.startsWith('Running:') && !u.taskId)
     await refreshSpend($)
@@ -657,6 +687,7 @@ export const register: Register = on => {
       await update($, upcoming, () => [])
       await update($, issue, () => null)
       await update($, live, () => null)
+      await update($, gist, () => null)
       await checkLanding($).catch(() => undefined)
       await showNeedCount($)
     }
@@ -837,14 +868,24 @@ export const register: Register = on => {
       if (label) {
         await update($, live, l => (l?.current?.id === id ? { ...l, current: undefined } : l))
       }
-      // The call went ahead or was refused: any dialog for it is answered
-      await dropNeeds($, n => n.id === id || n.id === `perm:${e.tool}`)
+      // The call went ahead or was refused: any dialog for it is answered, and a dialog's notice with it
+      await dropNeeds($, n => n.id === id || n.id === `perm:${e.tool}` || n.id === 'notify')
       // A command can land the work (a merge, a push) or move the session (into or out of a worktree): look as
       // soon as it has finished, whatever the timers are doing
       if (isMain && (e.tool === 'Bash' || e.tool === 'EnterWorktree' || e.tool === 'ExitWorktree')) {
         void checkLanding($).catch(() => undefined)
+        void findProject($).catch(() => undefined)
       }
     }
+  })
+
+  // A call allowed to run has had its dialog answered: clear it now, not when a long command finishes or the turn ends.
+  // A question or plan (by call id) stays until its call returns with the answer.
+  on('tool.run', async ($, e, next) => {
+    if ((await read($, needs)).some(n => n.id === `perm:${e.tool}` || n.id === 'notify')) {
+      await dropNeeds($, n => n.id === `perm:${e.tool}` || n.id === 'notify')
+    }
+    return next(e)
   })
 
   // Raised for the main loop only, however the turn began: a typed prompt, a wakeup, a task's notice
@@ -853,7 +894,8 @@ export const register: Register = on => {
     if (e.text) {
       request = e.text
     }
-    await dropNeeds($, n => n.id === 'turn')
+    // A new turn means the person answered: last turn's ask and any dialog's leftovers are settled
+    await dropNeeds($, n => n.id === 'turn' || n.id === 'notify' || n.id.startsWith('perm:'))
 
     const now = await $.clock.now()
     await settleUpcoming($, u => u.at !== undefined && u.at <= now)
@@ -905,6 +947,10 @@ export const register: Register = on => {
       // Summarized in the background so the turn's end is not held up
       void summarizeTurn($, request, turnActions, answer)
         .then(async summary => {
+          if (summary.gist) {
+            const fresh = summary.gist
+            await update($, gist, now => (now === fresh ? now : fresh))
+          }
           if (summary.done.length) {
             const at = await $.clock.now()
             await update($, done, list => [...list, ...summary.done.map(text => ({ text, at, detail: detail || undefined }))].slice(-50))
@@ -968,6 +1014,17 @@ export const register: Register = on => {
 
     return (
       <Box flexDirection="column" gap={1}>
+        {(b.where || b.about) && (
+          <Box flexDirection="column">
+            {b.where && (
+              <Text bold color="cyan" wrap="truncate-end">
+                {b.where}
+              </Text>
+            )}
+            {b.about && <Text wrap="wrap">{b.about}</Text>}
+          </Box>
+        )}
+
         {w && (
           <Box flexDirection="column" borderStyle="round" borderColor="cyan" paddingX={1}>
             {/* Plain text: a terminal without link support draws a Link's URL inline, which would push the title out */}
@@ -1175,6 +1232,7 @@ export const register: Register = on => {
     return (
       <Box>
         <Text wrap="truncate-end">
+          {b.where && <Text bold color="cyan">{`${b.where} · `}</Text>}
           {b.working && (
             <Text color="cyan">
               {b.working.key}

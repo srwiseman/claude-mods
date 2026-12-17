@@ -47,6 +47,6 @@ export type Issue = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'session-board': { done: Done[]; activity: Activity; upcoming: Upcoming[]; needs: Need[]; spend: Spend; issue: Issue | null; live: Live | null; isExpanded: boolean; landing: Landing | null }
+    'session-board': { done: Done[]; activity: Activity; upcoming: Upcoming[]; needs: Need[]; spend: Spend; issue: Issue | null; live: Live | null; isExpanded: boolean; landing: Landing | null; project: string | null; gist: string | null }
   }
 }
