@@ -35,7 +35,8 @@ Claude Code decides at startup whether your terminal can draw images. Inside a m
 
 - Reads the result of `Read` calls that returned a PNG, and remembers each call's file path for the session so it can label the picture.
 - For `SendUserFile`, reads the PNG files that were sent, from your disk, to draw them.
-- Nothing is written to disk or sent anywhere. It changes how those rows are drawn and nothing else.
+- On macOS, shrinks a picture over 256 KB to the size it is drawn at with `sips`, in a temporary folder it removes right away. The terminal is sent the picture's bytes inline, and long runs of them can spill on the screen as text. The file itself is untouched.
+- Nothing else is written to disk, and nothing is sent anywhere. It changes how those rows are drawn and nothing else.
 
 ## Credit
 

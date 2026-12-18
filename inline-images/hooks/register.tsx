@@ -1,6 +1,6 @@
 import type { BuiltinToolResults, Register } from 'claude-code'
 
-import { fit, fromRead, MAX_BYTES, pngSize, READ_BOX, SEND_BOX, type Shot } from './image'
+import { fit, fromRead, MAX_BYTES, pngSize, READ_BOX, SEND_BOX, shrinker, type Shot } from './image'
 
 type SendOut = BuiltinToolResults['SendUserFile']
 
@@ -23,6 +23,14 @@ const picture = (ui: any, viewport: number | undefined, shot: Shot, max: { colum
   )
 }
 
+// One cache for the module, so a redraw gets the same bytes and the terminal is sent nothing new.
+let shrink: ReturnType<typeof shrinker> | undefined
+
+function light($: any, shot: Shot, max: { columns: number; rows: number }) {
+  shrink ??= shrinker((argv, init) => $.process.run(argv, init))
+  return shrink(shot, max)
+}
+
 export const register: Register = on => {
   // Paths of Read calls, by tool_use_id: the result alone doesn't carry them.
   const readPaths = new Map<string, string>()
@@ -42,13 +50,13 @@ export const register: Register = on => {
       return s ? [s] : []
     })
     if (!shots.length) return next(e)
-    const line = await next(e)
+    const [line, small] = await Promise.all([next(e), Promise.all(shots.map(s => light($, s, READ_BOX)))])
     const ui = $.ui.resolve(e)
     const { Box } = ui
     return (
       <Box flexDirection="column" gap={1}>
         {line}
-        {shots.map(s => picture(ui, e.viewport?.columns, s, READ_BOX))}
+        {small.map(s => picture(ui, e.viewport?.columns, s, READ_BOX))}
       </Box>
     )
   })
@@ -59,7 +67,7 @@ export const register: Register = on => {
 
     if (e.props.tool === 'Read') {
       const s = fromRead(e.props.output, readPaths.get(e.props.tool_use_id))
-      return s ? picture($.ui.resolve(e), e.viewport?.columns, s, READ_BOX) : next(e)
+      return s ? picture($.ui.resolve(e), e.viewport?.columns, await light($, s, READ_BOX), READ_BOX) : next(e)
     }
 
     if (e.props.tool === 'SendUserFile') {
@@ -73,7 +81,7 @@ export const register: Register = on => {
         try {
           const { base64 } = await $.fs.read(f.path, { as: 'bytes' })
           const size = pngSize(base64)
-          if (size) shots.push({ png: base64, size, path: f.path })
+          if (size) shots.push(await light($, { png: base64, size, path: f.path }, SEND_BOX))
         } catch {}
       }
       if (!shots.length) return next(e)

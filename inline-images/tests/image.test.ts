@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { fit, fromRead, MAX_BYTES, pngSize, READ_BOX } from '../hooks/image'
+import { fit, fromRead, LIGHT_BYTES, MAX_BYTES, pngSize, READ_BOX, shrinker, shrinkWidth } from '../hooks/image'
 
 // A PNG's signature and IHDR, enough for the size reader: 640 x 320.
 const header = (w: number, h: number) => {
@@ -31,4 +31,30 @@ test('takes only PNG reads under the byte cap', () => {
   expect(fromRead(read('image/jpeg'))).toEqual(null)
   expect(fromRead(read('image/png', 'A'.repeat((MAX_BYTES * 4) / 3 + 8)))).toEqual(null)
   expect(fromRead({ type: 'text', file: {} })).toEqual(null)
+})
+
+const heavy = (w: number, h: number) => ({ png: header(w, h) + 'A'.repeat(LIGHT_BYTES * 2), size: { width: w, height: h } })
+
+test('shrinks only heavy pictures, to the width the box can show', () => {
+  expect(shrinkWidth({ png: header(3200, 1600), size: { width: 3200, height: 1600 } }, READ_BOX)).toEqual(null)
+  expect(shrinkWidth(heavy(3200, 1600), READ_BOX)).toEqual(720)
+  expect(shrinkWidth(heavy(500, 250), READ_BOX)).toEqual(500)
+})
+
+test('sends the smaller picture with its original shape, and makes it once', async () => {
+  let runs = 0
+  const small = header(720, 360)
+  const shrink = shrinker(async () => (runs++, { exitCode: 0, stdout: small + '\n', isStdoutTruncated: false }))
+  const shot = heavy(3200, 1600)
+  expect(await shrink(shot, READ_BOX)).toEqual({ png: small, size: shot.size })
+  await shrink(shot, READ_BOX)
+  expect(runs).toEqual(1)
+})
+
+test('keeps the original when shrinking fails', async () => {
+  const shot = heavy(3200, 1600)
+  const failed = shrinker(async () => ({ exitCode: 1, stdout: '', isStdoutTruncated: false }))
+  const missing = shrinker(async () => { throw new Error('no sh') })
+  expect(await failed(shot, READ_BOX)).toEqual(shot)
+  expect(await missing(shot, READ_BOX)).toEqual(shot)
 })
