@@ -1,6 +1,6 @@
 {
   "name": "inline-images",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Draws the PNGs Claude reads or sends you inline in the terminal transcript, in place of the one-line [image] reference",
   "author": {
     "name": "srwiseman",

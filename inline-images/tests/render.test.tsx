@@ -11,15 +11,8 @@ const header = (w: number, h: number) => {
   return btoa(String.fromCharCode(...b))
 }
 
-test('a heavy Read is drawn from the shrunken bytes', async ($, on) => {
-  const small = header(720, 360)
-  let runs = 0
-  on('process.run', () => {
-    runs++
-    return { value: { exitCode: 0, stdout: small, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  const base64 = header(3200, 1600) + 'A'.repeat(LIGHT_BYTES * 2)
-  const ui = await $.ui.mount({
+const readOf = (base64: string) =>
+  ({
     plugin: 'inline-images',
     surface: 'terminal',
     component: 'ToolResult',
@@ -30,7 +23,28 @@ test('a heavy Read is drawn from the shrunken bytes', async ($, on) => {
       isErrored: false,
       output: { type: 'image', file: { base64, type: 'image/png', originalSize: base64.length } },
     },
-  } as any)
+  }) as any
+
+test('with images forced on, the terminal is handed a path and no bytes', async ($, on) => {
+  on('env.get', () => ({ value: '1' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: '/c/a.png', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  const ui = await $.ui.mount(readOf(header(3200, 1600)))
+  const image = (await ui.find({ type: 'Image' })) as any
+  expect(image?.props.source).toEqual({ file: '/c/a.png', format: 'png' })
+  expect([image?.props.columns, image?.props.rows]).toEqual([60, 15])
+  await ui.unmount()
+})
+
+test('a heavy Read is drawn from the shrunken bytes', async ($, on) => {
+  on('env.get', () => ({ value: undefined }))
+  const small = header(720, 360)
+  let runs = 0
+  on('process.run', () => {
+    runs++
+    return { value: { exitCode: 0, stdout: small, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  const base64 = header(3200, 1600) + 'A'.repeat(LIGHT_BYTES * 2)
+  const ui = await $.ui.mount(readOf(base64))
   const image = (await ui.find({ type: 'Image' })) as any
   expect(runs).toBe(1)
   expect(image?.props.source).toEqual({ png: small })

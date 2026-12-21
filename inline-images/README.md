@@ -24,9 +24,11 @@ Claude Code decides at startup whether your terminal can draw images. Inside a m
 { "env": { "CLAUDE_CODE_FORCE_TERMINAL_IMAGES": "1" } }
 ```
 
+Claude Code also draws small thumbnails of its own and sends them as bytes, which can spill on the screen as text in a background session. Add `"CLAUDE_CODE_IMAGE_THUMBNAILS": "0"` to that `env` to leave the drawing to this mod.
+
 ## Limits
 
-- PNG only: Claude Code's `Image` element takes PNG or raw pixels. Convert other formats first, for example `sips -s format png photo.jpg --out photo.png` on macOS.
+- PNG only, plus JPEGs Claude reads when pictures go by path on macOS (below); that includes big PNGs, which Claude Code hands over as JPEG. Convert other formats first, for example `sips -s format png photo.jpg --out photo.png`.
 - Images over 2 MiB keep the default line.
 - Expanding a group of reads (ctrl+o) shows Claude Code's own rows.
 - Terminal only: the desktop app, VS Code and mobile are left as they are.
@@ -35,8 +37,9 @@ Claude Code decides at startup whether your terminal can draw images. Inside a m
 
 - Reads the result of `Read` calls that returned a PNG, and remembers each call's file path for the session so it can label the picture.
 - For `SendUserFile`, reads the PNG files that were sent, from your disk, to draw them.
-- On macOS, shrinks a picture over 256 KB to the size it is drawn at with `sips`, in a temporary folder it removes right away. The terminal is sent the picture's bytes inline, and long runs of them can spill on the screen as text. The file itself is untouched.
-- Nothing else is written to disk, and nothing is sent anywhere. It changes how those rows are drawn and nothing else.
+- With `CLAUDE_CODE_FORCE_TERMINAL_IMAGES` set, saves a copy of each picture in `~/Library/Caches/claude-inline-images` (`~/.cache` on Linux) and hands the terminal its path. A background session's screen is relayed to the terminal, and a relay that reconnects partway through a picture's bytes prints the rest as text; a path has nothing to spill. Copies are removed after 30 days. The terminal has to be on the same machine and read files named by the kitty protocol, as kitty, Ghostty and iTerm2 3.7.10 do; elsewhere the box stays blank.
+- Otherwise it sends the bytes, on macOS first shrinking a picture over 256 KB to the size it is drawn at with `sips`.
+- Your own files are untouched, and nothing is sent off your machine.
 
 ## Credit
 

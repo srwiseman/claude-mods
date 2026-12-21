@@ -1,6 +1,6 @@
 import type { BuiltinToolResults, Register } from 'claude-code'
 
-import { fit, fromRead, MAX_BYTES, pngSize, READ_BOX, SEND_BOX, shrinker, type Shot } from './image'
+import { fit, fromRead, MAX_BYTES, pngSize, READ_BOX, saver, SEND_BOX, shrinker, type Shot } from './image'
 
 type SendOut = BuiltinToolResults['SendUserFile']
 
@@ -13,7 +13,7 @@ const picture = (ui: any, viewport: number | undefined, shot: Shot, max: { colum
   const box = fit(shot.size, max, viewport)
   return (
     <Box key={shot.path ?? shot.png.slice(-16)} flexDirection="column" gap={1} marginLeft={2}>
-      <Image source={{ png: shot.png }} columns={box.columns} rows={box.rows} alt={`[image] ${nameOf(shot.path)}`} />
+      <Image source={shot.file ? { file: shot.file, format: 'png' } : { png: shot.png }} columns={box.columns} rows={box.rows} alt={`[image] ${nameOf(shot.path)}`} />
       {shot.path ? (
         <Text dimColor>
           <Link href={fileUrl(shot.path)} label={shot.path} />
@@ -23,12 +23,20 @@ const picture = (ui: any, viewport: number | undefined, shot: Shot, max: { colum
   )
 }
 
-// One cache for the module, so a redraw gets the same bytes and the terminal is sent nothing new.
-let shrink: ReturnType<typeof shrinker> | undefined
+// One cache each for the module, so a redraw names the same picture and the terminal is sent nothing new.
+const shrink = shrinker()
+const save = saver()
 
-function light($: any, shot: Shot, max: { columns: number; rows: number }) {
-  shrink ??= shrinker((argv, init) => $.process.run(argv, init))
-  return shrink(shot, max)
+// The picture as the terminal should get it: a path where it can read one, else no more bytes than
+// the box can show, and null when it can't be drawn. The variable makes Claude Code use the kitty protocol, the one that takes paths.
+async function light($: any, shot: Shot, max: { columns: number; rows: number }): Promise<Shot | null> {
+  const run = (argv: string[], init: { stdin: string; timeoutMs: number }) => $.process.run(argv, init)
+  if (/^(1|true|yes|on)$/i.test((await $.env.get('CLAUDE_CODE_FORCE_TERMINAL_IMAGES')) ?? '')) {
+    const file = await save(run, shot)
+    if (file) return { ...shot, file }
+  }
+  if (shot.isJpeg) return null
+  return shrink(run, shot, max)
 }
 
 export const register: Register = on => {
@@ -51,12 +59,14 @@ export const register: Register = on => {
     })
     if (!shots.length) return next(e)
     const [line, small] = await Promise.all([next(e), Promise.all(shots.map(s => light($, s, READ_BOX)))])
+    const drawn = small.filter(s => s !== null)
+    if (!drawn.length) return line
     const ui = $.ui.resolve(e)
     const { Box } = ui
     return (
       <Box flexDirection="column" gap={1}>
         {line}
-        {small.map(s => picture(ui, e.viewport?.columns, s, READ_BOX))}
+        {drawn.map(s => picture(ui, e.viewport?.columns, s, READ_BOX))}
       </Box>
     )
   })
@@ -67,7 +77,8 @@ export const register: Register = on => {
 
     if (e.props.tool === 'Read') {
       const s = fromRead(e.props.output, readPaths.get(e.props.tool_use_id))
-      return s ? picture($.ui.resolve(e), e.viewport?.columns, await light($, s, READ_BOX), READ_BOX) : next(e)
+      const drawn = s && (await light($, s, READ_BOX))
+      return drawn ? picture($.ui.resolve(e), e.viewport?.columns, drawn, READ_BOX) : next(e)
     }
 
     if (e.props.tool === 'SendUserFile') {
@@ -81,7 +92,8 @@ export const register: Register = on => {
         try {
           const { base64 } = await $.fs.read(f.path, { as: 'bytes' })
           const size = pngSize(base64)
-          if (size) shots.push(await light($, { png: base64, size, path: f.path }, SEND_BOX))
+          const shot = size && (await light($, { png: base64, size, path: f.path }, SEND_BOX))
+          if (shot) shots.push(shot)
         } catch {}
       }
       if (!shots.length) return next(e)
